@@ -20,6 +20,16 @@ Tests
 -----
   cargo test --release  ->  18 passed; 0 failed
 
+Change in 2.0.0: --offsets removed
+----------------------------------
+This tool reconstructs a vmlinux; it is not an exploit offset sheet.
+`--offsets` and its built-in task_struct / cred / file member lists are
+gone, together with the eight hardcoded symbol names.
+
+`--type <NAME[.FIELD]>` remains. It reads whatever struct you name out
+of .BTF, so it is a general BTF query rather than a curated list with
+an opinion about what you are going to do with it.
+
 Change in 2.0.0: wall-clock timing
 ----------------------------------
 Every run now prints total elapsed time on stderr:
@@ -45,7 +55,7 @@ Timing goes to stderr only; stdout stays machine-parseable, so
 
 Stage keys: read / boot / lz4 / kallsyms / btf-scan / btf-types /
 elf-build / write. Stages that did not apply (no compression, no
---offsets/--type) show as 0µs.
+--type) show as 0µs.
 
 Does timing change output? No. Both sample ELFs below reproduce their
 previous SHA1 byte for byte.
@@ -62,13 +72,6 @@ With -v the full banner follows (build host, toolchain, build date):
   (kleaf@build-host) (Android (15323222, +pgo, +bolt, +lto, +mlgo, based on
   r584948c) clang version 22.0.1 (...)) #1 SMP PREEMPT
   Mon Nov  9 22:27:53 UTC 2026
-
-`--offsets` now opens with a kernel block instead of jumping straight to
-symbols:
-
-  # ---- kernel ----
-  release                    6.18.21-android17-5-g5489049a8442-ab16881216-4k
-  base                       0xffffffc080000000
 
 The release string is not cosmetic: the major/minor pair selects which
 kallsyms layout to try first (pivot at 6.4). KernelVersion::detect() runs

@@ -108,49 +108,50 @@ vmlinux-to-elf boot.img out.elf --dump-kernel kernel.raw
 --btf-file <PATH>       用外部 .BTF 代替镜像内嵌的
 --dump-btf <PATH>       导出 .BTF
 --dump-kernel <PATH>    导出解压后的裸内核
---offsets               打印 exploit 常用结构偏移与关键符号
 --type <NAME[.FIELD]>   打印结构体布局；给 .FIELD 时只输出该字段偏移
 --no-btf                不生成 .BTF section
 --no-android-boot       把输入当裸内核，跳过 boot.img 解析
 -v, --verbose           打印各表偏移等诊断信息
 ```
 
-## 导出 exploit 偏移
+## 查询结构布局（`--type`）
 
-`.BTF` 不只是用来读的。带上 `--offsets` 会结合符号表和 BTF 直接打印一份
-换内核后最常用的清单：
+`--type` 是读 `.BTF` 的入口，用来核对某个结构体在**这个内核里**的实际布局。
+给完整名字输出整个结构，带 `.字段` 则只输出该字段的字节偏移：
 
 ```bash
-vmlinux-to-elf boot.img vmlinux.elf --offsets
+# 完整布局（匿名嵌套结构会被摊平，偏移是真偏移）
+vmlinux-to-elf boot.img vmlinux.elf --type cred
 ```
 
 ```text
-# ---- kernel ----
-release                    6.18.21-android17-5-g5489049a8442-ab16881216-4k
-base                       0xffffffc080000000
-
-# ---- symbols ----
-init_task                  0xffffffc0826ff240
-init_cred                  0xffffffc082712a50
-modprobe_path              0xffffffc0827988d0
-commit_creds               0xffffffc08031ced0
-prepare_kernel_cred        0xffffffc0804ec468
-
-# ---- task_struct (size 0x1280) ----
-cred                       +0x000908  struct cred *
-real_cred                  +0x000900  struct cred *
-comm                       +0x000918  char[16]
-pid                        +0x000718  pid_t
-
-# ---- cred (size 0xb8) ----
-uid                        +0x000008  kuid_t
-cap_effective              +0x000040  kernel_cap_t
-security                   +0x000080  void *
+# cred (size 0xb8, 27 members)
++0x0000  usage                          atomic_long_t
++0x0008  uid                            kuid_t
++0x000c  gid                            kgid_t
++0x0010  suid                           kuid_t
++0x0014  sgid                           kgid_t
++0x0018  euid                           kuid_t
++0x001c  egid                           kgid_t
++0x0020  fsuid                          kuid_t
++0x0024  fsgid                          kgid_t
++0x0030  cap_inheritable                kernel_cap_t
++0x0038  cap_permitted                  kernel_cap_t
++0x0040  cap_effective                  kernel_cap_t
++0x0080  security                       void *
++0x0088  user                           struct user_struct *
 ```
 
-注意 `cred` 在 6.1 是 `size 0xb0`、`uid +0x4`、`cap_effective +0x38`；
-到了 6.18 因为 `usage` 从 `atomic_t` 变成 `atomic_long_t`（4 字节变 8 字节），
-后面整排字段都后移了。**换内核后不能沿用旧偏移**，这是 `--offsets` 存在的意义。
+```bash
+# 单字段：stdout 只有一个十六进制值，可直接喂给脚本
+OFFSET=$(vmlinux-to-elf boot.img vmlinux.elf --type cred.uid 2>/dev/null)
+echo $OFFSET          # 0x8（6.18）/ 0x4（6.1）
+```
+
+同一个结构在不同内核间会变。`cred` 在 6.1 是 `size 0xb0`、`uid +0x4`、
+`cap_effective +0x38`；到 6.18 因为 `usage` 从 `atomic_t` 变成
+`atomic_long_t`（4 字节变 8 字节），后面整排字段都后移了。所以偏移必须
+现查，不能跨版本沿用。
 
 任意结构体都能查，不必是内置清单：
 
@@ -178,7 +179,7 @@ echo $OFFSET          # 0x838
 4. **还原 `.BTF`**：用刚恢复的 `__start_BTF` / `__stop_BTF` 精确夹取；
    没有这两个符号时退回校验 header + 扫魔数。
 5. **写 ELF**：`.kernel`（`AX`）+ `.bss`（`NOBITS`）+ `.symtab` + `.strtab` + `.BTF`。
-6. **解析 BTF**（仅 `--offsets` / `--type` 时）：遍历类型表，跟随 typedef
+6. **解析 BTF**（仅 `--type` 时）：遍历类型表，跟随 typedef
    还原 `atomic_t` / `kuid_t` / `kernel_cap_t` 这类源码里的名字，数组长度从
    `btf_array.nelems` 取，匿名嵌套结构摊平后给出真实字节偏移。
 

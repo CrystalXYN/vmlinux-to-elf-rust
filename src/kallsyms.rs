@@ -94,8 +94,6 @@ pub struct Kallsyms {
     pub num_syms: usize,
     pub is_64_bits: bool,
     pub big_endian: bool,
-    /// `Linux version` banner, when the image carries one.
-    pub version: Option<KernelVersion>,
     /// File offsets of each recovered table, useful for diagnostics.
     pub token_table_offset: usize,
     pub names_offset: usize,
@@ -245,7 +243,6 @@ impl Kallsyms {
             num_syms,
             is_64_bits,
             big_endian,
-            version: version.cloned(),
             token_table_offset,
             names_offset,
             markers_offset,

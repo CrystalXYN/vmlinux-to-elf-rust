@@ -20,7 +20,6 @@ struct Args {
     btf_file: Option<String>,
     dump_btf: Option<String>,
     dump_kernel: Option<String>,
-    offsets: bool,
     type_query: Option<String>,
     e_machine: u16,
     no_android_boot: bool,
@@ -69,7 +68,6 @@ OPTIONS:
     --btf-file <PATH>       Use an external .BTF blob instead of the embedded one
     --dump-btf <PATH>       Also write the recovered .BTF to this path
     --dump-kernel <PATH>    Also write the decompressed raw kernel Image
-    --offsets               Print exploit-relevant struct offsets and symbols
     --type <NAME[.FIELD]>   Print a struct layout, or just one field offset
     --no-btf                Do not emit a .BTF section
     --no-android-boot       Treat the input as a raw kernel, not a boot image
@@ -95,7 +93,6 @@ fn parse_args() -> Result<Args, String> {
         btf_file: None,
         dump_btf: None,
         dump_kernel: None,
-        offsets: false,
         type_query: None,
         e_machine: 183,
         no_android_boot: false,
@@ -132,7 +129,6 @@ fn parse_args() -> Result<Args, String> {
             "--btf-file" => args.btf_file = Some(take("--btf-file")?),
             "--dump-btf" => args.dump_btf = Some(take("--dump-btf")?),
             "--dump-kernel" => args.dump_kernel = Some(take("--dump-kernel")?),
-            "--offsets" => args.offsets = true,
             "--type" => args.type_query = Some(take("--type")?),
             "--e-machine" => {
                 let v = take("--e-machine")?;
@@ -351,7 +347,7 @@ fn run(args: &Args) -> Result<(), String> {
 
     // ---- BTF type walk (only when asked) ------------------------------------
     let t = Instant::now();
-    let parsed_btf = if args.offsets || args.type_query.is_some() {
+    let parsed_btf = if args.type_query.is_some() {
         match &btf_bytes {
             Some(blob) => Some(
                 btf_types::Btf::parse(blob)
@@ -359,7 +355,7 @@ fn run(args: &Args) -> Result<(), String> {
             ),
             None => {
                 return Err(
-                    "--offsets/--type need a .BTF section, but the kernel has none".into(),
+                    "--type needs a .BTF section, but the kernel has none".into(),
                 )
             }
         }
@@ -406,9 +402,6 @@ fn run(args: &Args) -> Result<(), String> {
     );
 
     if let Some(btf) = &parsed_btf {
-        if args.offsets {
-            print_offsets(btf, &kallsyms);
-        }
         if let Some(query) = &args.type_query {
             print_type(btf, query)?;
         }
@@ -436,76 +429,6 @@ fn fmt_dur(d: Duration) -> String {
         format!("{:.2}ms", us as f64 / 1_000.0)
     } else {
         format!("{us}µs")
-    }
-}
-
-/// Symbols an exploit normally needs to resolve first.
-const OFFSET_SYMBOLS: &[&str] = &[
-    "init_task",
-    "init_cred",
-    "init_nsproxy",
-    "modprobe_path",
-    "core_pattern",
-    "commit_creds",
-    "prepare_kernel_cred",
-    "selinux_state",
-];
-
-/// Structs and the members worth printing, in field order.
-const OFFSET_STRUCTS: &[(&str, &[&str])] = &[
-    (
-        "task_struct",
-        &[
-            "thread_info", "stack", "tasks", "pid", "tgid", "mm", "files", "fs",
-            "real_cred", "cred", "comm", "signal", "nsproxy",
-        ],
-    ),
-    (
-        "cred",
-        &[
-            "usage", "uid", "gid", "suid", "sgid", "euid", "egid", "fsuid", "fsgid",
-            "cap_inheritable", "cap_permitted", "cap_effective", "security", "user",
-        ],
-    ),
-    ("file", &["f_op", "f_mode", "f_flags", "f_cred", "private_data"]),
-];
-
-fn print_offsets(btf: &btf_types::Btf, kallsyms: &kallsyms::Kallsyms) {
-    println!();
-    println!("# ---- kernel ----");
-    match &kallsyms.version {
-        Some(v) => println!("{:<26} {}", "release", v.release),
-        None => println!("{:<26} <unknown>", "release"),
-    }
-    println!("{:<26} 0x{:016x}", "base", kallsyms.base_address);
-
-    println!();
-    println!("# ---- symbols ----");
-    for name in OFFSET_SYMBOLS {
-        match kallsyms.find(name) {
-            Some(sym) => println!("{name:<26} 0x{:016x}", sym.address),
-            None => println!("{name:<26} <not in kallsyms>"),
-        }
-    }
-
-    for (struct_name, wanted) in OFFSET_STRUCTS {
-        let Some(id) = btf.find(struct_name) else {
-            println!();
-            println!("# {struct_name}: <no BTF type>");
-            continue;
-        };
-        let size = btf.size_of(id).unwrap_or(0);
-        println!();
-        println!("# ---- {struct_name} (size 0x{size:x}) ----");
-        for field in wanted.iter() {
-            match btf.find_member(id, field) {
-                Some(member) => {
-                    let ty = btf.describe(member.type_id);
-                    println!("{field:<26} +0x{:06x}  {ty}", member.byte_offset());
-                }
-                None => println!("{field:<26} <absent>"),
-            }
-        }
     }
 }
 
