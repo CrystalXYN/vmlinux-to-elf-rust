@@ -97,6 +97,9 @@ vmlinux-to-elf boot.img vmlinux.elf --dump-btf kernel.btf
 # 裸 Image（已手动解压过）
 vmlinux-to-elf Image vmlinux.elf --no-android-boot
 
+# 手上有现成的 stripped vmlinux（ET_EXEC）也可以直接喂，会按 PT_LOAD 重排
+vmlinux-to-elf vmlinux vmlinux.sym.elf
+
 # 只想要解压后的内核，不建 ELF？先 dump 再单独处理
 vmlinux-to-elf boot.img out.elf --dump-kernel kernel.raw
 ```
@@ -210,6 +213,27 @@ echo $OFFSET          # 0x838
   `num_syms` 个「看起来还行」的字，基址仍然像个内核地址，于是安静地错下去。
   现在 `table_looks_sane()` 加了三道：非零 ≥ 95%、升序 ≥ 98%、跨度不超过
   镜像的 16 倍。
+
+### 输入是 vmlinux ELF 时
+
+`vmlinux` 是 `ET_EXEC`，`PT_LOAD` 的文件偏移和虚拟地址并不相等——x86_64 的
+`.text` 常在文件偏移 `0x200000` 而 vaddr 是 `0xffffffff81000000`，arm64 也常有
+`0x10000` 的错位。把整个文件当裸镜像平铺，就等于凭空整体位移这么多：符号地址
+仍然是对的（kallsyms 存绝对值），但按地址反汇编会读到错的字节，经常是一片零。
+
+所以输入是 ELF 时先按 `p_vaddr - base` 把各段重新铺一遍（等价于
+`objcopy -O binary` 的结果），段间空洞补零，再往下走原来的流程。把 6.1 样本的 raw 内核包成 `p_offset=0x200000` 的 `ET_EXEC` 复现，同一个符号地址：
+
+```
+commit_creds = 0xffffffc0083fcf28
+平铺后该处字节   688940b9   ← 错的指令
+重排后字节       3f2303d5   ← paciasp，函数序言
+```
+
+重排后输出的 ELF 与直接喂 raw 内核逐字节相同（SHA1 `9abc707a…`）。
+
+另外，如果输入自带 `.symtab`（没 strip 过的 vmlinux），工具会提示一句——那种
+文件本来就有符号，直接拿去用就行，不需要重建。
 
 ### 未重定位的 vmlinux
 

@@ -6,6 +6,7 @@ mod gzip;
 mod kallsyms;
 mod lz4;
 mod reloc;
+mod vmlinux_in;
 
 use std::env;
 use std::fs;
@@ -195,19 +196,29 @@ fn run(args: &Args) -> Result<(), String> {
         eprintln!("[*] read {} ({} bytes)", args.input, data.len());
     }
 
-    if data.len() >= 4 && &data[..4] == b"\x7fELF" {
-        eprintln!(
-            "[!] {} already looks like an ELF file. This tool expects a raw kernel \
-             image or an Android boot.img; rebuilding from a symbolized ELF will \
-             produce a meaningless result.",
-            args.input
-        );
-    }
-
     let mut payload = data;
+    // A vmlinux ELF carries its own load addresses; the laid-out image starts
+    // at this base, so kallsyms must agree with it rather than re-derive one.
+    let mut elf_base: Option<u64> = None;
 
     let t = Instant::now();
-    if !args.no_android_boot {
+    if vmlinux_in::is_elf64_exec(&payload) {
+        if vmlinux_in::has_symtab(&payload) {
+            eprintln!(
+                "[!] {} is a symbolized ELF: it already ships .symtab, so you \
+                 probably do not need this tool",
+                args.input
+            );
+        }
+        let layout = vmlinux_in::rebuild(&payload)
+            .map_err(|e| format!("cannot rebuild an image from this ELF: {e}"))?;
+        eprintln!(
+            "[+] vmlinux ELF: {} PT_LOAD segment(s), laid out at base 0x{:x}",
+            layout.segments, layout.base
+        );
+        payload = layout.image;
+        elf_base = Some(layout.base);
+    } else if !args.no_android_boot {
         if let Some((image, kernel)) = boot::try_parse(&payload) {
             eprintln!(
                 "[+] Android boot image v{}: kernel @0x{:x}, {} bytes, payload={}",
@@ -275,7 +286,7 @@ fn run(args: &Args) -> Result<(), String> {
     }
 
     let mut kallsyms =
-        kallsyms::Kallsyms::new(&payload, true, args.base_address, version.as_ref());
+        kallsyms::Kallsyms::new(&payload, true, args.base_address.or(elf_base), version.as_ref());
 
     // A plain `vmlinux` keeps its absolute tables at zero until the ELF
     // relocations are applied; the addresses only materialize after
@@ -311,7 +322,7 @@ fn run(args: &Args) -> Result<(), String> {
 
                 let mut patched = payload.clone();
                 let applied = reloc::apply(&mut patched, table, base);
-                match kallsyms::Kallsyms::new(&patched, true, None, version.as_ref()) {
+                match kallsyms::Kallsyms::new(&patched, true, elf_base, version.as_ref()) {
                     Ok(k) => {
                         eprintln!(
                             "[+] applied {applied} R_AARCH64_RELATIVE relocations \
