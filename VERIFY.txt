@@ -1,0 +1,177 @@
+vmlinux-to-elf (Rust) — verification record
+===========================================
+version 2.0.0
+pure std, zero external crates (builds offline on Termux)
+
+Build
+-----
+  cargo build --release
+  cargo build --release --target aarch64-unknown-linux-musl   # Android/Termux
+
+Cross-compile needs .cargo/config.toml:
+
+  [target.aarch64-unknown-linux-musl]
+  linker = "rust-lld"
+
+rust-lld ships with rustup, so no gcc cross toolchain is required.
+Result is a statically linked aarch64 ELF (~448 KB), runs directly on Android.
+
+Tests
+-----
+  cargo test --release  ->  18 passed; 0 failed
+
+Change in 2.0.0: wall-clock timing
+----------------------------------
+Every run now prints total elapsed time on stderr:
+
+  [*] total 319.3ms
+
+With -v it also prints a per-stage breakdown:
+
+  [*] stage timings:
+      read         43.7ms
+      boot         21.0ms
+      lz4             0µs
+      kallsyms    112.6ms
+      btf-scan     3.28ms
+      btf-types       0µs
+      elf-build    74.2ms
+      write        63.9ms
+      [*] total 319.3ms
+
+Timing goes to stderr only; stdout stays machine-parseable, so
+`--type cred.uid` still emits nothing but `0x8` and
+`X=$(... --type cred.uid 2>/dev/null)` keeps working.
+
+Stage keys: read / boot / lz4 / kallsyms / btf-scan / btf-types /
+elf-build / write. Stages that did not apply (no compression, no
+--offsets/--type) show as 0µs.
+
+Does timing change output? No. Both sample ELFs below reproduce their
+previous SHA1 byte for byte.
+
+Kernel version reporting
+------------------------
+The `Linux version ...` banner compiled into the image is parsed and printed:
+
+  [+] kernel version: 6.18.21-android17-5-g5489049a8442-ab16881216-4k
+
+With -v the full banner follows (build host, toolchain, build date):
+
+  Linux version 6.18.21-android17-5-g5489049a8442-ab16881216-4k
+  (kleaf@build-host) (Android (15323222, +pgo, +bolt, +lto, +mlgo, based on
+  r584948c) clang version 22.0.1 (...)) #1 SMP PREEMPT
+  Mon Nov  9 22:27:53 UTC 2026
+
+`--offsets` now opens with a kernel block instead of jumping straight to
+symbols:
+
+  # ---- kernel ----
+  release                    6.18.21-android17-5-g5489049a8442-ab16881216-4k
+  base                       0xffffffc080000000
+
+The release string is not cosmetic: the major/minor pair selects which
+kallsyms layout to try first (pivot at 6.4). KernelVersion::detect() runs
+once in main and the result is passed into Kallsyms::new, so the 43 MB
+image is scanned once for the banner, not twice.
+
+Measured releases:
+  sample A -> 6.18.21-android17-5-g5489049a8442-ab16881216-4k
+  sample B -> 6.1.134-android14-11-o-g5b336363ebad
+
+Sample A — 6.18.21-android17 kernel
+-----------------------------------
+input           boot.img, 100,663,296 bytes, Android boot header v4
+kernel          @0x1000, 43,207,168 bytes, payload=arm64_image (UNCOMPRESSED)
+kallsyms        144,226 symbols
+base            0xffffffc080000000
+token_table     0x1828988
+names           0x160f538
+markers         0x18280b8
+offsets         0x1828f28        <- 6.4+ layout: AFTER kallsyms_token_index
+relative_base   0xffffffc080000000
+.BTF            @0x1b4c000, 6,986,821 bytes (4,243,352 bytes of types)
+types           168,901
+.bss            0xab000
+output ELF      50,419,528 bytes
+SHA1            597d0ecd140287f3bda94f489adfe741fa68cbb4
+
+key symbols
+  commit_creds        0xffffffc08031ced0   (entry bytes 3f 23 03 d5 = paciasp)
+  prepare_kernel_cred 0xffffffc0804ec468
+  init_task           0xffffffc0826ff240
+  init_cred           0xffffffc082712a50
+  modprobe_path       0xffffffc0827988d0
+  core_pattern        0xffffffc0827d5600
+  selinux_state       0xffffffc08299a630
+  init_nsproxy        0xffffffc0827124f0
+  __pi__text          0xffffffc080000000
+
+structs (from BTF)
+  task_struct  size 0x1280
+    thread_info +0x000000  stack  +0x000038  tasks +0x000648
+    mm          +0x000698  pid    +0x000718  tgid  +0x00071c
+    real_cred   +0x000900  cred   +0x000908  comm  +0x000918
+    fs          +0x000940  files  +0x000948  nsproxy +0x000958
+    signal      +0x000960
+  cred  size 0xb8
+    usage   +0x000000  atomic_long_t    <- was atomic_t on 6.1, now 8 bytes
+    uid     +0x000008  gid   +0x00000c
+    suid    +0x000010  sgid  +0x000014
+    euid    +0x000018  egid  +0x00001c
+    fsuid   +0x000020  fsgid +0x000024
+    cap_inheritable +0x000030
+    cap_permitted   +0x000038
+    cap_effective   +0x000040
+    security +0x000080  user +0x000088
+  file  size 0xd0
+    f_mode +0x000004  f_op +0x000008  private_data +0x000018
+    f_flags +0x000028 f_cred +0x000030
+
+closed-loop check
+  read init_task+0x900 (real_cred) -> 0xffffffc082712a50 == init_cred
+  read init_task+0x908 (cred)      -> 0xffffffc082712a50 == init_cred
+  uid=gid=0 at +0x8/+0xc of that cred
+
+Sample B — 6.1.134-android14 kernel (regression baseline)
+---------------------------------------------------------
+input           boot.img, 67,108,864 bytes, Android boot header v4
+kernel          @0x1000, 17,209,364 bytes, payload=lz4_legacy
+decompressed    35,633,664 bytes
+kallsyms        110,432 symbols
+base            0xffffffc008000000
+offsets         0x12269d0
+names           0x1292760
+markers         0x14045c8
+token_table     0x1455aa8
+.BTF            @0x1631124, 5,804,520 bytes (3,459,264 bytes of types)
+types           134,796
+.bss            0x1b4000
+output ELF      40,938,232 bytes
+SHA1            9abc707ad500bfd265b82f436e71238ef828157c
+total           315.6ms
+
+Defects fixed for 6.4+ (see README)
+-----------------------------------
+1. kallsyms_offsets moved AFTER kallsyms_token_index in 6.4.
+   The old code only walked backwards from num_syms, so on 6.18 it
+   misread bytes before kallsyms_names as relative_base and produced
+   a garbage base like 0xa3632302000 WITHOUT any error.
+   Fix: parse `Linux version X.Y.Z`, and for >=6.4 scan forward from
+   token_index_end (decode_offsets_forward).
+2. No sanity check on the recovered base address.
+   Fix: plausible_base() — on 64-bit a kernel base must be 0 or
+   >= 0xffff800000000000, otherwise the anchor is rejected and the
+   next candidate is tried.
+3. The `Linux version` string search was capped at 8 MiB, but this
+   EFI-stub image puts the banner at 0x13c019e (19.7 MB), so version
+   detection returned None and the 6.4+ path never ran.
+   Fix: search the whole image.
+
+Cross-check against the Python implementation
+---------------------------------------------
+On sample A the upstream Python tool independently derives
+kallsyms_offsets 0x01828f28 and the same base 0xffffffc080000000.
+Symbol count: Python 144,225 vs Rust 144,226 — the difference is
+__pi__text. The Python writer de-duplicates .symtab entries by name
+and drops it; this implementation keeps every symbol.

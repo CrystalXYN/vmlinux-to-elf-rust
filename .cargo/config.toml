@@ -1,0 +1,4 @@
+# Cross-compiling for Android/Termux without a gcc cross toolchain:
+# link with the rust-lld that ships inside the Rust toolchain.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"

@@ -1,0 +1,17 @@
+[package]
+name = "vmlinux-to-elf"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.70"
+description = "Recover a fully analyzable .ELF (symbols + BTF) from a raw kernel or Android boot.img"
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "vmlinux-to-elf"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
