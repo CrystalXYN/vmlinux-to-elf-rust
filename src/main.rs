@@ -2,8 +2,10 @@ mod boot;
 mod btf;
 mod btf_types;
 mod elf;
+mod gzip;
 mod kallsyms;
 mod lz4;
+mod reloc;
 
 use std::env;
 use std::fs;
@@ -233,15 +235,20 @@ fn run(args: &Args) -> Result<(), String> {
         eprintln!("[+] LZ4 legacy: {compressed} -> {} bytes", payload.len());
     } else if lz4::is_modern(&payload) {
         return Err("modern LZ4 frames are not supported yet; decompress with `lz4 -d` first".into());
+    } else if gzip::is_gzip(&payload) {
+        let compressed = payload.len();
+        payload = gzip::decompress(&payload)
+            .map_err(|e| format!("gzip decompression failed: {e}"))?;
+        eprintln!("[+] gzip: {compressed} -> {} bytes", payload.len());
     } else if let Some(kind) = boot::payload_kind(&payload) {
         // Detected but unsupported. Fail loudly here rather than scanning
         // compressed bytes for kallsyms and reporting a confusing "no
         // symbols" error much later.
-        if matches!(kind, "gzip" | "zstd" | "xz" | "bzip2" | "lzop") {
+        if matches!(kind, "zstd" | "xz" | "bzip2" | "lzop") {
             return Err(format!(
                 "kernel payload is {kind}-compressed, which this build does not decompress; \
                  unpack it first and re-run with --no-android-boot \
-                 (gzip: `gunzip -c`, xz: `xz -dc`, zstd: `zstd -d`, bzip2: `bunzip2 -c`)"
+                 (xz: `xz -dc`, zstd: `zstd -d`, bzip2: `bunzip2 -c`)"
             ));
         }
     }
@@ -267,8 +274,63 @@ fn run(args: &Args) -> Result<(), String> {
         None => {}
     }
 
-    let kallsyms =
-        kallsyms::Kallsyms::new(&payload, true, args.base_address, version.as_ref())?;
+    let mut kallsyms =
+        kallsyms::Kallsyms::new(&payload, true, args.base_address, version.as_ref());
+
+    // A plain `vmlinux` keeps its absolute tables at zero until the ELF
+    // relocations are applied; the addresses only materialize after
+    // R_AARCH64_RELATIVE entries are written back. Retry on a copy, and only
+    // when the first attempt clearly failed or produced a non-kernel base.
+    let unrelocated = match &kallsyms {
+        Err(_) => true,
+        Ok(k) => k.base_address != 0 && k.base_address < 0xffff_8000_0000_0000,
+    };
+
+    if unrelocated && args.base_address.is_none() {
+        if let Some(table) = reloc::find_table(&payload) {
+            if verbose {
+                eprintln!(
+                    "[*] relocation table: {} entries @0x{:x}",
+                    table.count, table.offset
+                );
+            }
+            for base in reloc::candidate_bases(&payload, table) {
+                let (writable, settled) = reloc::probe(&payload, table, base);
+                // The right base keeps the table inside the file and leaves it
+                // unapplied; anything else is a different guess.
+                if writable * 10 < table.count * 9 || settled * 10 > table.count * 9 {
+                    if verbose {
+                        eprintln!(
+                            "    base 0x{base:x}: {writable}/{count} map into the file, \
+                             {settled} already applied",
+                            count = table.count
+                        );
+                    }
+                    continue;
+                }
+
+                let mut patched = payload.clone();
+                let applied = reloc::apply(&mut patched, table, base);
+                match kallsyms::Kallsyms::new(&patched, true, None, version.as_ref()) {
+                    Ok(k) => {
+                        eprintln!(
+                            "[+] applied {applied} R_AARCH64_RELATIVE relocations \
+                             (load base 0x{base:x})"
+                        );
+                        payload = patched;
+                        kallsyms = Ok(k);
+                        break;
+                    }
+                    Err(e) if verbose => {
+                        eprintln!("    base 0x{base:x}: {e}");
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    let kallsyms = kallsyms?;
     stages.push(("kallsyms", t.elapsed()));
     eprintln!(
         "[+] kallsyms: {} symbols, base 0x{:x}",

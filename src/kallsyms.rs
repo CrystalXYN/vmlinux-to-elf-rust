@@ -729,6 +729,63 @@ impl Kallsyms {
         }
     }
 
+    /// Sanity-check a decoded address table.
+    ///
+    /// Checking only the base was not enough: on an unrelocated image the
+    /// anchor can drift into the arm64 instruction stream, where the bytes
+    /// happen to decode into `num_syms` words whose base still looks like a
+    /// kernel address. The table itself, though, is not sorted and its values
+    /// are not all canonical addresses, which is what this rejects.
+    ///
+    /// Real kallsyms tables are emitted in ascending address order, contain no
+    /// holes, and every entry lies inside the loaded image window.
+    fn table_looks_sane(addresses: &[u64], img_len: usize, address_size: usize) -> bool {
+        let n = addresses.len();
+        if n < 16 {
+            return false;
+        }
+
+        let mut prev: Option<u64> = None;
+        let mut ordered = 0usize;
+        let mut non_null = 0usize;
+        let mut canonical = 0usize;
+        let mut min = u64::MAX;
+        let mut max = 0u64;
+
+        for &a in addresses {
+            if a == 0 {
+                continue;
+            }
+            non_null += 1;
+            min = min.min(a);
+            max = max.max(a);
+            if Self::plausible_base(a, address_size) {
+                canonical += 1;
+            }
+            if let Some(p) = prev {
+                if a >= p {
+                    ordered += 1;
+                }
+            }
+            prev = Some(a);
+        }
+
+        if non_null * 20 < n * 19 {
+            return false; // a real table has no holes
+        }
+        if canonical != non_null {
+            return false; // every entry must itself be a kernel address
+        }
+        if ordered * 100 < (n - 1) * 98 {
+            return false; // symbols are stored in ascending order
+        }
+        if max.saturating_sub(min) > (img_len as u64).saturating_mul(16) {
+            return false; // the whole table must fit in the image window
+        }
+
+        true
+    }
+
     /// 6.4+ layout: offsets first, then relative_base, both after token_index.
     fn decode_offsets_forward(
         img: &[u8],
@@ -764,6 +821,9 @@ impl Kallsyms {
         let zeroes = addresses.iter().filter(|&&a| a == 0).count();
         if zeroes * 5 > addresses.len() {
             return Err("too many null addresses, likely wrong table".into());
+        }
+        if !Self::table_looks_sane(&addresses, img.len(), address_size) {
+            return Err("address table failed sanity checks".into());
         }
 
         Ok((start, addresses, relative_base))
@@ -836,6 +896,9 @@ impl Kallsyms {
         if zeroes * 5 > addresses.len() {
             return Err("too many null addresses, likely wrong table".into());
         }
+        if !Self::table_looks_sane(&addresses, img.len(), address_size) {
+            return Err("address table failed sanity checks".into());
+        }
 
         Ok((start, addresses, relative_base))
     }
@@ -880,6 +943,9 @@ impl Kallsyms {
         let zeroes = addresses.iter().filter(|&&a| a == 0).count();
         if zeroes * 5 > addresses.len() {
             return Err("too many null addresses, likely wrong table".into());
+        }
+        if !Self::table_looks_sane(&addresses, img.len(), address_size) {
+            return Err("address table failed sanity checks".into());
         }
 
         Ok((start, addresses, 0))

@@ -20,6 +20,8 @@
 | 耗时 | 无 | 默认报总耗时，`-v` 给出分阶段 |
 | 同名符号 | 写入 `.symtab` 时按名字去重，会丢符号 | 忠实保留全部条目 |
 | `.bss` | 固定猜 16 MiB | 从 `__bss_start`/`_end` 推断 |
+| gzip 内核 | 依赖 `zlib` | 内置 DEFLATE 解码器 |
+| 未重定位 vmlinux | 需手工 `--base-address` | 自动应用 `R_AARCH64_RELATIVE` 并推出基址 |
 
 ### 关于 `.BTF` 的零冗余
 
@@ -172,7 +174,8 @@ echo $OFFSET          # 0x838
    （本镜像 `header_size=0`、`ramdisk_size=0`），因此用魔数指纹 + 回退扫描，
    而不是盲信头部字段。
 2. **解压**：识别 LZ4 legacy frame（`0x184C2102`），按 `[magic][u32 块长][块]`
-   循环解块。也识别 gzip/bzip2/lzma/zstd 并给出明确报错而不是静默失败。
+   循环解块；识别 gzip 就地解压（自带 DEFLATE 解码器，含 CRC32/ISIZE 校验，
+   见下文）。bzip2 / lzma / zstd 给出明确报错而不是静默失败。
 3. **找回 kallsyms**：内核即使 strip 过也会保留压缩符号表。靠结构不变量依次定位
    `token_table` → `token_index` → `markers` → `names` → `num_syms` → `offsets`，
    不依赖固定偏移。
@@ -201,23 +204,51 @@ echo $OFFSET          # 0x838
 - banner 不保证在镜像前部：带 EFI stub 的大 Image 把 `Linux version` 放在
   **19.7 MB**（0x13c019e）处，只搜前 8 MiB 的版本检测会直接失效，连带
   6.4+ 分支也走不到。
+- 光校验基址不够，还要校验**表本身**。链路上的两张表（`kallsyms_addresses`
+  与 `kallsyms_offsets`）都是升序、无空洞、且每个值都是内核地址——真实
+  kallsyms 都是这个形状。只验基址时，锚点滑进 arm64 指令流也能凑出
+  `num_syms` 个「看起来还行」的字，基址仍然像个内核地址，于是安静地错下去。
+  现在 `table_looks_sane()` 加了三道：非零 ≥ 95%、升序 ≥ 98%、跨度不超过
+  镜像的 16 倍。
 
-## 验证：两个真实样本
+### 未重定位的 vmlinux
 
-两个都是开启 `CONFIG_DEBUG_INFO_BTF=y` + `KALLSYMS_ALL=y` 的量产 Android 内核。
+部分厂商直接把链接产物 dump 出来，地址表还是全 0，真实地址要靠
+`R_AARCH64_RELATIVE` 回填。本工具会自动处理，两个细节值得记：
 
-| 项 | 6.1.134-android14 | 6.18.21-android17 |
-|---|---|---|
-| boot.img 大小 | 64 MiB | 96 MiB |
-| kernel payload | LZ4 legacy，解压后 35,633,664 B | **未压缩** arm64 Image，43,207,168 B |
-| 符号数 | 110,432 | 144,226 |
-| base address | `0xffffffc008000000` | `0xffffffc080000000` |
-| `.BTF` | 0x1631124，5,804,520 B | 0x1b4c000，6,986,821 B |
-| BTF 类型数 | 134,796 | 168,901 |
-| `.bss` | 0x1b4000 | 0xab000 |
-| 输出 ELF | 40,938,232 B | 50,419,528 B |
-| ELF SHA1 | `9abc707ad500bfd265b82f436e71238ef828157c` | `597d0ecd140287f3bda94f489adfe741fa68cbb4` |
-| 耗时（本机） | 0.31 s | 0.33 s |
+- 对 vmlinux 而言基址（load bias）为 0，所以一条相对重定位的结果就是
+  `*r_offset = r_addend`。`r_addend` 读成 `i64` 是个负数（本例
+  `-0x7ff8000000`），但按 `u64` 看它就是最终内核地址
+  `0xffffff8008000000`——再往上加基址就重复计算了。
+- 基址不能从**最小** `r_offset` 反推。`.rela.dyn` 只重写 `.data` 里的指针，
+  最小 `r_offset` 落在 `.text` 之后（本例 `0xffffff80096ab000`，比基址高
+  22 MB），按它对齐会得到 `0xffffff8009800000` 这种错值。可用的约束是
+  **最大** `r_offset` 贴着文件末尾：`align_up(max(r_offset) - img.len(), 512K)`
+  在本例正好给出 `0xffffff8008080000`。候选值按 512 KiB 步长向上试探，
+  哪个能让 kallsyms 解析成功就用哪个。
+
+## 验证：三个真实样本
+
+都是量产 Android 内核；前两个开 `CONFIG_DEBUG_INFO_BTF=y`，第三个是 4.14 时代的
+MTK 内核（那时还没有 BTF，且镜像是未重定位的 vmlinux）。
+
+| 项 | 6.1.134-android14 | 6.18.21-android17 | 4.14.186+ (MTK) |
+|---|---|---|---|
+| boot.img 大小 | 64 MiB | 96 MiB | 32 MiB |
+| kernel payload | LZ4 legacy，解压后 35,633,664 B | **未压缩** arm64 Image，43,207,168 B | **gzip**，解压后 48,947,200 B |
+| 重定位 | 不需要 | 不需要 | 248,570 条 `R_AARCH64_RELATIVE` |
+| 符号数 | 110,432 | 144,226 | 97,984 |
+| base address | `0xffffffc008000000` | `0xffffffc080000000` | `0xffffff8008080000` |
+| `.BTF` | 0x1631124，5,804,520 B | 0x1b4c000，6,986,821 B | 无 |
+| BTF 类型数 | 134,796 | 168,901 | — |
+| `.bss` | 0x1b4000 | 0xab000 | 0x1000000 |
+| 输出 ELF | 40,938,232 B | 50,419,528 B | 55,137,072 B |
+| ELF SHA1 | `9abc707ad500bfd265b82f436e71238ef828157c` | `597d0ecd140287f3bda94f489adfe741fa68cbb4` | — |
+| 耗时（本机） | 0.35 s | 0.39 s | 1.01 s |
+
+第三例的 `kallsyms_addresses` 在重定位前全为 0；回填后首个 `text` 符号
+`0xffffff8008081000`，与 `base + 0x1000` 吻合。符号表与原 Python 版逐行比对
+97,985 条 `readelf -sW` 输出**无差异**。
 
 6.1 样本的关键符号：
 
@@ -241,9 +272,11 @@ init_cred.usage=4 uid=0 gid=0
 
 ## 已知限制
 
-- 压缩格式只解 **LZ4 legacy**（Android boot.img 用的就是它）。gzip / zstd / xz /
-  bzip2 / lzop 会被签名识别并直接报错，提示先解压再配 `--no-android-boot` 使用，
-  不会静默地把压缩流当成裸内核去扫 kallsyms。
+- 压缩格式解 **LZ4 legacy**（Android boot.img 常用的那种）和 **gzip**（MTK 常用）。
+  zstd / xz / bzip2 / lzop 会被签名识别并直接报错，提示先解压再配
+  `--no-android-boot` 使用，不会静默地把压缩流当成裸内核去扫 kallsyms。
+  gzip 是内置的小型 DEFLATE 解码器（约 400 行），不依赖 `flate2` 也不调
+  `gunzip`，单文件静态二进制的承诺仍然成立。
 - 只生成 64 位 ELF。32 位内核的 kallsyms 表能解，但输出 ELF 未适配。
 - 不恢复 `.debug_*`：内核镜像里本来就没有。`objcopy -O binary` 只搬 `SHF_ALLOC`
   段，DWARF 节在生成 Image 时就被丢弃了——想要调试信息只能用带 vmlinux 的构建产物。
